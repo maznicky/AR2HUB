@@ -1637,6 +1637,260 @@ local function velOf(key, pos, now)
     return h.vel
 end
 
+-- ---------------- Ballistic prediction ----------------
+-- Taken from AR2's Client.Libraries.Bullets (decompiled 2026-12-03). t seconds
+-- after firing, a bullet is at
+--     origin + dir * (FireConfig.MuzzleVelocity * Globals.MuzzleVelocityMod) * t
+--            + (0, Globals.ProjectileGravity * t^2, 0)
+-- Gravity is g*t^2 (no one-half), there is NO drag, and the round is dropped
+-- after Globals.ShotMaxDistance studs of travel. Hits are decided on THIS
+-- client against what it renders and then reported, so no ping term is needed.
+--
+-- Solving for the aim point: the round flies straight along the aim line at
+-- speed s and sags by g*t^2, so aim at
+--     A = (target + V*t) - (0, g*t^2, 0),   t = |A - origin| / s
+-- t sits on both sides; a few fixed-point passes settle it to far under a
+-- millisecond, because s is hundreds of times faster than any target.
+--
+-- Reading the numbers is safe: only CHANGING FireConfig/RecoilData trips the
+-- Telemetry hash (note 12). Nothing here writes game memory.
+AB.Ball = AB.Ball or {}
+AB.Ball.Speeds  = AB.Ball.Speeds or {}     -- lower-case item name -> FireConfig.MuzzleVelocity
+AB.Ball.Names   = AB.Ball.Names  or {}     -- lower-case -> name as the game spells it
+AB.Ball.FILE    = "ar2_ballistics.txt"   -- in C:/matcha/workspace; survives restarts
+AB.Ball.Gun, AB.Ball.Speed = nil, nil      -- equipped gun and its effective speed (studs/s)
+AB.BallOn  = true                -- the UI toggle below starts checked
+
+-- Globals are ValueObjects under ReplicatedStorage.Globals (Configs.Globals
+-- copies them into its table at start-up), so they read without a scan.
+AB.Ball.readGlobal = function(name)
+    local ok, v = pcall(function()
+        local rs = game:GetService("ReplicatedStorage")
+        local g = rs and rs:FindFirstChild("Globals")
+        local o = g and g:FindFirstChild(name)
+        return o and o.Value
+    end)
+    if ok and type(v) == "number" then return v end
+    return nil
+end
+
+-- Matcha hands some strings back as the raw bytes of a POINTER (see
+-- resolveJson). Names are plain printable text, so anything else is decoded.
+AB.Ball.gcString = function(v)
+    if type(v) ~= "string" or v == "" then return nil end
+    -- getgc reports string values wrapped in quotes: "AK-47" -> AK-47
+    if not string.find(v, "[^\32-\126]") then return (string.match(v, '^"(.*)"$') or v) end
+    if #v < 4 or #v > 8 then return nil end
+    local addr = 0
+    for i = #v, 1, -1 do addr = addr * 256 + string.byte(v, i) end
+    local ok, s = pcall(memory_read, "string", addr)
+    if ok and type(s) == "string" and s ~= "" and not string.find(s, "[^\32-\126]") then
+        return s
+    end
+    return nil
+end
+
+AB.Ball.save = function()
+    if not writefile then return end
+    local lines = {
+        "#mod\t"     .. tostring(AB.Ball.Mod or ""),
+        "#grav\t"    .. tostring(AB.Ball.Grav or ""),
+        "#maxdist\t" .. tostring(AB.Ball.MaxDist or ""),
+    }
+    for k, v in pairs(AB.Ball.Speeds) do
+        lines[#lines + 1] = (AB.Ball.Names[k] or k) .. "\t" .. string.format("%.9g", v)
+    end
+    pcall(writefile, AB.Ball.FILE, table.concat(lines, "\n"))
+end
+
+AB.Ball.load = function()
+    if not readfile then return false end
+    if isfile then
+        local okf, has = pcall(isfile, AB.Ball.FILE)
+        if not (okf and has) then return false end
+    end
+    local ok, s = pcall(readfile, AB.Ball.FILE)
+    if not ok or type(s) ~= "string" then return false end
+    local n = 0
+    for line in string.gmatch(s, "[^\n]+") do
+        local k, v = string.match(line, "^(.-)\t(.*)$")
+        local num = tonumber(v)
+        if k == "#mod" then AB.Ball.Mod = AB.Ball.Mod or num
+        elseif k == "#grav" then AB.Ball.Grav = AB.Ball.Grav or num
+        elseif k == "#maxdist" then AB.Ball.MaxDist = AB.Ball.MaxDist or num
+        elseif k and k ~= "" and num and num > 0 then
+            local lk = string.lower(k)
+            AB.Ball.Speeds[lk], AB.Ball.Names[lk] = num, k
+            n = n + 1
+        end
+    end
+    return n > 0
+end
+
+-- Gun data, read-only, two heap scans (~20-35 s freeze each), ONCE: the result
+-- is saved to ar2_ballistics.txt. Measured 2026-12-03:
+--   * readtbl(addr, n) reads n NODES and runs straight past the end of the table
+--     into its neighbours, so "the FireConfig near this RealName" can belong to
+--     the next item (it paired the AUG with the Auto-5 shotgun). Never trust a
+--     readtbl window; bound it by the table's own header.
+--   * A table HEADER (the pointer a table-valued TValue holds; tag 6 at +12)
+--     has its node array at +24 and lsizenode at +7. readtbl(node - 64, size)
+--     then reads exactly the table's own 2^lsizenode nodes.
+--   * getgc string values come back wrapped in quotes.
+-- Pass 1: RealName (to learn the gun names) + the bullet Globals.
+-- Pass 2: getgc(gun names) hits the ItemData root table, whose value for each
+-- name is that item's header -> its own FireConfig -> MuzzleVelocity.
+AB.Ball.ownNodes = function(H)
+    local okn, node = pcall(memory_read, "uintptr", H + 24)
+    local okl, lsz = pcall(memory_read, "byte", H + 7)
+    if not (okn and okl and node and lsz) or lsz > 12 then return nil end
+    local size = 2 ^ lsz
+    local ok, t = pcall(readtbl, node - 64, size + 2)
+    if not ok or type(t) ~= "table" then return nil end
+    local out = {}
+    for _, x in pairs(t) do
+        if type(x) == "table" and x.addr and x.addr >= node and x.addr < node + size * 32 then
+            out[tostring(x.key)] = x
+        end
+    end
+    return out
+end
+AB.Ball.headerOf = function(addr)
+    local okg, tag = pcall(memory_read, "int", addr + 12)
+    local okp, H = pcall(memory_read, "uintptr", addr)
+    if okg and tag == 6 and okp and H and H > 65536 then return H end
+    return nil
+end
+
+AB.Ball.Scanning = false
+AB.Ball.scan = function(report)
+    local BB = AB.Ball
+    if BB.Scanning or not getgc then return end
+    BB.Scanning = true
+    report("pass 1 of 2 - the game freezes ~30 s")
+    task.spawn(function()
+        local t0 = tick()
+        local ok, res = pcall(getgc, { "RealName", "ProjectileGravity",
+            "MuzzleVelocityMod", "ShotMaxDistance", "FallDamageStart" })
+        local cands = {}
+        if not ok or type(res) ~= "table" then
+            BB.Scanning = false
+            report("pass 1 failed - try again")
+            return
+        end
+        -- gun names: keep a name if Type "Firearm" sits within a table's reach
+        -- of its RealName (over-inclusive is harmless, pass 2 checks exactly)
+        local names, seen = {}, {}
+        for _, e in ipairs(res) do
+            local key = tostring(e.key)
+            if key == "RealName" and e.tbl then
+                local name = BB.gcString(e.value)
+                if name and not seen[name] then
+                    local okt, t = pcall(readtbl, e.tbl - 64 * 32 - 64, 130)
+                    for _, x in pairs(okt and t or {}) do
+                        if type(x) == "table" and tostring(x.key) == "Type"
+                           and BB.gcString(x.value) == "Firearm" then
+                            seen[name] = true
+                            names[#names + 1] = name
+                            break
+                        end
+                    end
+                end
+            elseif tostring(e.type) == "number" and e.addr then
+                local okr, v = pcall(memory_read, "double", e.addr)
+                if not (okr and type(v) == "number") then v = tonumber(e.value) end
+                if v and e.tbl then
+                    cands[#cands + 1] = { key = key, v = v, tbl = e.tbl }
+                end
+            end
+        end
+        res = nil
+        -- Other tables also carry these key names (measured: ProjectileGravity 4
+        -- and 3, ShotMaxDistance 1). The real Configs.Globals table is the one
+        -- holding FallDamageStart = 20, and its entries sit within a few KB of
+        -- each other, so take each key's candidate nearest that anchor.
+        local anchors = {}
+        for _, c in ipairs(cands) do
+            if c.key == "FallDamageStart" and c.v == 20 then anchors[#anchors + 1] = c.tbl end
+        end
+        local function nearest(key)
+            local best, bd
+            for _, c in ipairs(cands) do
+                if c.key == key then
+                    for _, a in ipairs(anchors) do
+                        local d = math.abs(c.tbl - a)
+                        if d < 65536 and (not bd or d < bd) then best, bd = c.v, d end
+                    end
+                end
+            end
+            return best
+        end
+        BB.ScanGrav = nearest("ProjectileGravity")
+        BB.ScanMod  = nearest("MuzzleVelocityMod")
+        BB.ScanMax  = nearest("ShotMaxDistance")
+        print(string.format("[AR2 Hub] ballistics pass 1: %d gun names in %.0fs", #names, tick() - t0))
+        if #names == 0 then
+            BB.Scanning = false
+            report("pass 1 found no guns - try again")
+            return
+        end
+        report(string.format("pass 2 of 2 - %d guns, freezes ~30 s", #names))
+        task.wait(0.2)
+        local t1 = tick()
+        local ok2, res2 = pcall(getgc, names)
+        if not ok2 or type(res2) ~= "table" then
+            BB.Scanning = false
+            report("pass 2 failed - try again")
+            return
+        end
+        local got, new = 0, 0
+        for _, e in ipairs(res2) do
+            local name = tostring(e.key)
+            local H = e.addr and BB.headerOf(e.addr)
+            local item = H and BB.ownNodes(H)
+            local rn = item and item.RealName and BB.gcString(item.RealName.value)
+            if rn == name and item.FireConfig then
+                local H2 = BB.headerOf(item.FireConfig.addr)
+                local fc = H2 and BB.ownNodes(H2)
+                local mv = fc and fc.MuzzleVelocity
+                if mv and mv.addr then
+                    local okv, v = pcall(memory_read, "double", mv.addr)
+                    if okv and type(v) == "number" and v > 0 then
+                        local lk = string.lower(name)
+                        if not BB.Speeds[lk] then new = new + 1 end
+                        if BB.Speeds[lk] ~= v then got = got + 1 end
+                        BB.Speeds[lk], BB.Names[lk] = v, name
+                    end
+                end
+            end
+        end
+        BB.Mod     = BB.ScanMod  or BB.readGlobal("MuzzleVelocityMod") or BB.Mod
+        BB.Grav    = BB.ScanGrav or BB.readGlobal("ProjectileGravity") or BB.Grav
+        BB.MaxDist = BB.ScanMax  or BB.readGlobal("ShotMaxDistance")   or BB.MaxDist
+        local total = 0
+        for _ in pairs(BB.Speeds) do total = total + 1 end
+        if total > 0 then BB.save() end
+        BB.Scanning = false
+        print(string.format("[AR2 Hub] ballistics: %d guns (%d new) in %.0fs total; mod %s, gravity %s, max %s",
+            total, new, tick() - t0, tostring(BB.Mod), tostring(BB.Grav), tostring(BB.MaxDist)))
+        report(total > 0 and string.format("ready - %d guns saved", total)
+                         or "pass 2 matched no guns - tell Claude")
+    end)
+end
+
+-- Fixed-point intercept. origin = camera, tpos = target part, vel = target
+-- velocity, s = bullet speed, g = ProjectileGravity. Returns aim point, flight time.
+AB.Ball.solve = function(origin, tpos, vel, s, g)
+    local t = (tpos - origin).Magnitude / s
+    local A = tpos
+    for _ = 1, 5 do
+        local P = tpos + vel * t
+        A = Vector3.new(P.X, P.Y - g * t * t, P.Z)
+        t = (A - origin).Magnitude / s
+    end
+    return A, t
+end
+
 local function wrapPi(a)
     if a >  math.pi then a = a - 2*math.pi end
     if a < -math.pi then a = a + 2*math.pi end
@@ -1675,6 +1929,7 @@ local function moveMouse(dxc, dyc)
     if math.abs(accY) >= step then sy = math.modf(accY); accY = accY - sy end
     if sx ~= 0 or sy ~= 0 then
         pcall(function() mousemoverel(sx, sy) end)
+        AB.SentX = (AB.SentX or 0) + sx     -- for the per-zoom sensitivity learner
     end
 end
 
@@ -1754,6 +2009,7 @@ end
 
 task.spawn(function()
     local lockPart, lockName, lockKey, lockHum = nil, nil, nil, nil
+    local SK = { fov = nil, t0 = 0, yaw0 = 0, held = 0 }   -- per-zoom sensitivity learner state
     local lastSelect, lastTick = 0, tick()
 
     while _G.AR2HUB_GEN == GEN do
@@ -1799,6 +2055,32 @@ task.spawn(function()
             local fallStuds = FALLOFF_M * ABDIV
             local tau  = math.max(0.005, AB.Smooth * 0.016)   -- seconds
             local gain = 1 - math.exp(-dt / tau)
+
+            -- ---------- PER-ZOOM SENSITIVITY ----------
+            -- RAD_PER_COUNT was calibrated unscoped. Scoping in lowers how far the
+            -- camera turns per mouse count (snipers far more than rifles), so the
+            -- same counts under-steer and the lock feels soft. The real ratio is
+            -- learned while aiming: every ~0.12 s, compare the yaw the camera
+            -- actually turned with the yaw the counts we sent should have given,
+            -- and keep a running ratio per FOV. Yaw only, because recoil kicks pitch.
+            AB.SensK = AB.SensK or {}
+            local fovNow = (cam and cam.FieldOfView) or 70
+            local fk = math.floor(fovNow + 0.5)
+            if SK.fov ~= fk or (now - SK.held) > 0.1 then
+                SK.fov, SK.t0, SK.yaw0, AB.SentX = fk, now, curYaw, 0
+            elseif now - SK.t0 >= 0.12 then
+                local sent = AB.SentX or 0
+                if math.abs(sent) >= 15 then
+                    local r = wrapPi(curYaw - SK.yaw0) / (-sent * RAD_PER_COUNT)
+                    if r > 0.02 and r < 2.5 then
+                        local k0 = AB.SensK[fk] or 1
+                        AB.SensK[fk] = k0 + (r - k0) * 0.35
+                    end
+                end
+                SK.t0, SK.yaw0, AB.SentX = now, curYaw, 0
+            end
+            SK.held = now
+            local sk = math.clamp(AB.SensK[fk] or 1, 0.03, 1.5)
 
             -- ---------- SELECTION ----------
             -- Sticky holds the first target for as long as the key is down, so
@@ -1867,7 +2149,23 @@ task.spawn(function()
                     --   on, amount 0     -> tracking compensation only (tau)
                     --   on, amount N     -> compensation plus N studs of lead
                     local aimPos = tpos
-                    if AB.PredOn then
+                    local ballS = AB.BallOn and AB.Ball.Speed
+                    if ballS and ballS > 0 then
+                        -- BALLISTIC: lead and drop from the held gun's real
+                        -- bullet speed and the game's gravity, solved for this
+                        -- exact range. Replaces the manual sliders below.
+                        local v = vel
+                        -- velocity noise on a standing target would wobble the aim
+                        if Vector3.new(v.X, 0, v.Z).Magnitude < 1 then v = Vector3.new(0, v.Y, 0) end
+                        if math.abs(v.Y) < 4 then v = Vector3.new(v.X, 0, v.Z) end
+                        -- tau: the smoothing controller trails a mover by about
+                        -- vel*tau, so the solve starts from where it will be
+                        local A, tf = AB.Ball.solve(cp, tpos + v * tau, v, ballS, AB.Ball.Grav or 0)
+                        aimPos = A
+                        AB.Ball.LastRange, AB.Ball.LastFlight = raw, tf
+                        AB.Ball.LastLift = A.Y - (tpos.Y + v.Y * (tf + tau))
+                        AB.Ball.LastLead = Vector3.new(v.X, 0, v.Z).Magnitude * (tf + tau)
+                    elseif AB.PredOn then
                         aimPos = tpos + vel * tau
                         -- Prediction proper is a DISTANCE: this many studs ahead
                         -- along the target's travel. Faded out at close range by
@@ -1890,7 +2188,7 @@ task.spawn(function()
                     -- t = range/speed, so doubling the range quadruples the
                     -- drop. The slider is therefore "studs of lift at 100 m",
                     -- which makes one calibration hold at every range.
-                    if AB.DropStud ~= 0 then
+                    if AB.DropStud ~= 0 and not (ballS and ballS > 0) then
                         local lift
                         if AB.DropScale then
                             -- quadratic: correct for gravity, but it means the lift
@@ -1922,16 +2220,16 @@ task.spawn(function()
                         else
                             local dYaw = wrapPi(math.atan2(u.X, u.Z) - curYaw)
                             local dPit = math.asin(math.clamp(u.Y, -1, 1)) - curPitch
-                            local dxc = (-dYaw / RAD_PER_COUNT) * AB.Sens * gain
-                            local dyc = (-dPit / RAD_PER_COUNT) * AB.Sens * gain
+                            local dxc = (-dYaw / RAD_PER_COUNT) * AB.Sens * gain / sk
+                            local dyc = (-dPit / RAD_PER_COUNT) * AB.Sens * gain / sk
                             if dxc >  MAX_STEP then dxc =  MAX_STEP end
                             if dxc < -MAX_STEP then dxc = -MAX_STEP end
                             if dyc >  MAX_STEP then dyc =  MAX_STEP end
                             if dyc < -MAX_STEP then dyc = -MAX_STEP end
                             moveMouse(dxc, dyc)
                             AB.Locked = lockKey
-                            AB.Status = string.format("%s  %.0fpx",
-                                string.sub(lockName or "?", 1, 20), math.tan(ang) * focal)
+                            AB.Status = string.format("%s  %.0fpx  x%.2f",
+                                string.sub(lockName or "?", 1, 20), math.tan(ang) * focal, sk)
                         end
                     end
                 end
@@ -1987,6 +2285,66 @@ feelSec:Slider("Smoothness", 3, 0.5, 1, 15, "", function(v) AB.Smooth = v end,
 feelSec:Slider("Sensitivity", 1.0, 0.05, 0.1, 3, "x", function(v) AB.Sens = v end,
     "Trim for the calibrated 0.002443 rad/count. Leave at 1.00 unless you change in-game sensitivity.")
 
+leadSec:Toggle("Ballistic Prediction", true, function(v) AB.BallOn = v end,
+    "Leads and lifts the aim from the gun you are holding: its real bullet speed, the game's bullet gravity, the target's distance and how it is moving. Switches automatically when you change guns. Needs Scan Gun Data once; until then (or for a gun it does not know) the manual settings below are used.")
+AB.Ball.Lbl  = leadSec:LiveLabel("Gun data: not loaded")
+AB.Ball.Lbl2 = leadSec:LiveLabel("")
+AB.Ball.status = function(s) pcall(function() AB.Ball.Lbl:SetText("Gun data: " .. s) end) end
+-- Two heap scans are heavy enough to crash Matcha (it did, 2026-12-03, with the
+-- data already saved). So when the table is loaded the button only arms: a
+-- second press within 5 s is needed to actually rescan.
+leadSec:Button("Rescan Gun Data", function()
+    local n = 0
+    for _ in pairs(AB.Ball.Speeds) do n = n + 1 end
+    if n > 0 and not (AB.Ball.ArmedAt and tick() - AB.Ball.ArmedAt < 5) then
+        AB.Ball.ArmedAt = tick()
+        AB.Ball.status(string.format("%d guns already saved - press again within 5 s to rescan", n))
+        return
+    end
+    AB.Ball.ArmedAt = nil
+    AB.Ball.scan(AB.Ball.status)
+end, "NOT needed normally: all guns are saved in ar2_ballistics.txt and load automatically. Only rescan after a game update changes gun stats. It freezes the game twice for ~30 s and can crash Matcha, so it asks for a second press when data is already loaded.")
+
+-- Equipped gun, 2 Hz. Loads the saved table and the Globals first.
+task.spawn(function()
+    if not next(AB.Ball.Speeds) then AB.Ball.load() end
+    AB.Ball.Mod     = AB.Ball.readGlobal("MuzzleVelocityMod") or AB.Ball.Mod
+    AB.Ball.Grav    = AB.Ball.readGlobal("ProjectileGravity") or AB.Ball.Grav
+    AB.Ball.MaxDist = AB.Ball.readGlobal("ShotMaxDistance")   or AB.Ball.MaxDist
+    while _G.AR2HUB_GEN == GEN do
+        local P = svcPlayers()
+        local char = P and P.LocalPlayer and P.LocalPlayer.Character
+        local item = char and (readEquipped(char))
+        AB.Ball.Gun = (item and item ~= "") and item or nil
+        local base = AB.Ball.Gun and AB.Ball.Speeds[string.lower(AB.Ball.Gun)]
+        AB.Ball.Speed = base and base * (AB.Ball.Mod or 1) or nil
+        if not AB.Ball.Scanning and not (AB.Ball.ArmedAt and tick() - AB.Ball.ArmedAt < 5) then
+            local n = 0
+            for _ in pairs(AB.Ball.Speeds) do n = n + 1 end
+            if n == 0 then
+                AB.Ball.status("not loaded - press Scan Gun Data")
+                pcall(function() AB.Ball.Lbl2:SetText("") end)
+            elseif not AB.Ball.Gun then
+                AB.Ball.status(string.format("%d guns - nothing held", n))
+                pcall(function() AB.Ball.Lbl2:SetText("") end)
+            elseif not AB.Ball.Speed then
+                AB.Ball.status(string.format("%s not in table - manual lead", AB.Ball.Gun))
+                pcall(function() AB.Ball.Lbl2:SetText("") end)
+            else
+                AB.Ball.status(string.format("%s  %.0f studs/s%s", AB.Ball.Gun, AB.Ball.Speed,
+                    AB.Ball.Grav and string.format(", g %.1f", AB.Ball.Grav) or ", NO gravity"))
+                if AB.Ball.LastFlight and AB.Locked then
+                    pcall(function() AB.Ball.Lbl2:SetText(string.format(
+                        "last: %.0f m, flight %.2fs, lift %.1f, lead %.1f studs",
+                        (AB.Ball.LastRange or 0) / ABDIV, AB.Ball.LastFlight, AB.Ball.LastLift or 0, AB.Ball.LastLead or 0)) end)
+                end
+            end
+        end
+        task.wait(0.5)
+    end
+end)
+
+leadSec:Label("Manual (used when Ballistic has no data):")
 leadSec:Toggle("Prediction", false, function(v) AB.PredOn = v end,
     "Off = aim exactly where the target is, no lead at all. On with Amount 0 = tracking compensation only, which stops it trailing runners. On with Amount above 0 adds that much lead on top.")
 leadSec:Slider("Prediction Amount", 0, 0.25, 0, 20, " studs", function(v) AB.PredStud = v end,
@@ -2657,7 +3015,33 @@ local ZCOL = {
     special = C(245, 170,  70),  -- orange, same as the vehicle middle band
     armed   = C(120, 190, 255),  -- blue: notable, not a jackpot
     normal  = C(245, 246, 250),  -- white
+    key     = C(255, 215,  60),  -- gold: drops a key
 }
+
+-- Key zombies (2026-12-03). Eight zombie configs drop a key through CorpseDrops, and
+-- every one of them is named "Unique ... <place> Key" - e.g. "Unique Male Farmer
+-- Tanktop Bounty Fields Key" drops "Key Bountyfields Bunker". The model in
+-- workspace.Zombies carries the config's name, so a name ending in " Key" is enough,
+-- and a key zombie added in a later update is still caught (labelled plainly "Key").
+-- Suffix -> what the key opens, checked longest first.
+ZE.KeyPlaces = {
+    { "Arcade Basement Key", "Arcade Basement" },
+    { "Bounty Fields Key",   "Bountyfields Bunker" },
+    { "Costume Trunk Key",   "Costume Trunk" },
+    { "Bank Deposit Key",    "Bank Deposit" },
+    { "Hospital Key",        "Hospital" },
+    { "Armory Key",          "Military Armory" },
+    { "Garage Key",          "Airfield Garage" },
+    { "Huron Key",           "Huron" },
+}
+ZE.keyLabel = function(name)
+    if string.sub(name, -4) ~= " Key" then return nil end
+    for _, kp in ipairs(ZE.KeyPlaces) do
+        if string.sub(name, -#kp[1]) == kp[1] then return kp[2] .. " Key" end
+    end
+    return "Key"
+end
+ZE.KeyKnown = {}        -- names already announced, so each spawn toasts once
 
 -- Exclusives with no Mod suffix. Matched case-insensitively as substrings, so
 -- "Heavy Survey" covers every colour of that bag.
@@ -2667,6 +3051,7 @@ local SPECIAL_EXTRA = {
 }
 
 local ZOMB_CATS = {
+    { key = "key",    label = "Key Zombies",      side = "Left"  },
     { key = "sgun",   label = "Special Guns",     side = "Left"  },
     { key = "smelee", label = "Special Melee",    side = "Left"  },
     { key = "sbag",   label = "Special Backpacks",side = "Left"  },
@@ -2699,6 +3084,8 @@ for _, c in ipairs(ZOMB_CATS) do
         target:Toggle(c.label, ZE.Show[c.key] == true,
             function(v) ZE.Show[c.key] = v end)
 end
+zSpecSec:Label("Key = drops a key (gold). Shown at any")
+zSpecSec:Label("distance, with a pop-up when one appears.")
 zRestSec:Label("Armed = ordinary gun, melee or bag.")
 zRestSec:Label("Normal = carries nothing worth taking.")
 
@@ -2714,6 +3101,10 @@ end
 
 -- returns category key, a short description of the notable item
 local function classify(z)
+    -- key zombies first: what they drop matters more than what they carry
+    local okn, nm = pcall(function() return z.Name end)
+    local kl = okn and type(nm) == "string" and ZE.keyLabel(nm)
+    if kl then return "key", kl end
     local eq = z:FindFirstChild("Equipment")
     if not eq then return "normal", nil end
     local gun, melee, bag
@@ -2780,12 +3171,34 @@ local function zombSweepStep(now)
             local part = z:FindFirstChild("Head") or z:FindFirstChild("HumanoidRootPart")
             if part then
                 local cat, item = classify(z)
-                zOut[#zOut + 1] = { part = part, name = shortName(z.Name), cat = cat, item = item }
+                zOut[#zOut + 1] = { part = part, cat = cat, item = item, full = z.Name,
+                                    name = (cat == "key") and "Key Zombie" or shortName(z.Name) }
             end
         end
     end
     if zIdx > #zQueue then
         ZE.Live = zOut                     -- swap in whole, so nothing flickers
+        -- announce each key zombie once; one that leaves the list can announce again
+        if ZE.Show.key then
+            local present, cp = {}, camPos()
+            for _, e in ipairs(zOut) do
+                if e.cat == "key" and e.full then
+                    present[e.full] = true
+                    if not ZE.KeyKnown[e.full] then
+                        ZE.KeyKnown[e.full] = true
+                        local okp, p = pcall(function() return e.part.Position end)
+                        local away = ""
+                        if okp and cp and typeof(p) == "Vector3" then
+                            away = ", " .. metres((p - cp).Magnitude) .. E.DistanceUnit .. " away"
+                        end
+                        toast("Key Zombie", e.item .. " zombie" .. away, 8)
+                    end
+                end
+            end
+            for n in pairs(ZE.KeyKnown) do
+                if not present[n] then ZE.KeyKnown[n] = nil end
+            end
+        end
         zQueue, zOut, zIdx = nil, nil, 1
         zSweptAt = now
     end
@@ -2846,7 +3259,7 @@ AR2SPAWN("zombie esp", function()
                                 -- which makes table.sort throw "invalid order function"
                                 -- - and an error here kills this loop for good
                                 if okd and type(d) == "number" and d == d
-                                   and d < math.huge and d <= maxStuds then
+                                   and d < math.huge and (d <= maxStuds or e.cat == "key") then
                                     cand[#cand + 1] = { e = e, d = d }
                                 end
                             end
@@ -2857,7 +3270,12 @@ AR2SPAWN("zombie esp", function()
                     -- An unsorted shortlist just means the markers are not the nearest,
                     -- which is a far better failure than no markers at all.
                     pcall(function()
-                        table.sort(cand, function(a, b) return a.d < b.d end)
+                        -- key zombies first, so nearby zombies can never fill the pool
+                        table.sort(cand, function(a, b)
+                            local ka, kb = a.e.cat == "key", b.e.cat == "key"
+                            if ka ~= kb then return ka end
+                            return a.d < b.d
+                        end)
                     end)
                     local short = {}
                     for i = 1, math.min(#cand, ZOMB_POOL) do short[i] = cand[i].e end
@@ -2879,12 +3297,13 @@ AR2SPAWN("zombie esp", function()
                             okd, d = pcall(function() return (pos - cp).Magnitude end)
                         end
                         if okd and type(d) == "number" then
-                            if d <= maxStuds then
+                            if d <= maxStuds or e.cat == "key" then
                                 local pt, visible = toScreen(pos + Vector3.new(0, 2, 0))
                                 if visible then
                                     n = n + 1
                                     local o = pool[n]
-                                    local col = (e.cat == "armed") and ZCOL.armed
+                                    local col = (e.cat == "key") and ZCOL.key
+                                             or (e.cat == "armed") and ZCOL.armed
                                              or (e.cat == "normal") and ZCOL.normal
                                              or ZCOL.special
 
@@ -3086,6 +3505,410 @@ task.spawn(function()
     end
 end)
 end
+-- ==================== Explosives ESP (Visuals > Explosives) ====================
+-- Built on the Event ESP's system: per-type toggles, sites remembered after they stream
+-- out, deleted only once you are close enough to trust their absence, "spotted" toasts
+-- after a priming sweep, and the same ring + core markers and draw range.
+--
+-- A placed explosive is a map element: workspace.Map.Elements["Deployed <item>"], a Folder
+-- holding a Model of the same name with a Base part on the ground (verified with an M14
+-- mine, 2026-11-25: Base + Body, 0.54 x 0.05 studs). Elements stream in and out with
+-- distance, which is why sites are remembered rather than redrawn from each sweep.
+-- Reading the ~1900 element names costs ~78 ms in one go, so the sweep is chunked across
+-- ticks like the zombie sweep. Only the M14 name is verified; the others are matched by
+-- keyword, and any other "Deployed ..." name is listed under Status so the real names can
+-- be confirmed when one turns up.
+-- Almost no top-level locals: the main chunk is at Luau's 200 register limit.
+do
+_G.EXPLESP = _G.EXPLESP or {}
+local XE = _G.EXPLESP
+XE.Show     = {}                       -- type key -> true; nothing scans until one is on
+XE.Reg      = {}                       -- type key -> { site, ... }
+XE.Primed   = {}                       -- type key -> first sweep done (no toasts before it)
+XE.Sites    = {}                       -- flat list for the renderer and the map
+XE.Fresh    = {}
+XE.Unknown  = XE.Unknown or {}         -- other "Deployed ..." names seen, for discovery
+XE.Notify   = true
+XE.POOL     = 32
+XE.PERTICK  = 120                      -- element names read per tick during a sweep
+XE.SWEEP    = 1.0                      -- seconds between sweeps
+-- metres, like the Event ESP's tunables; converted to studs below
+XE.ClusterM = 6                        -- same-type explosives closer than this are one site
+XE.TrustM   = 80                       -- inside this, a missing explosive is really gone
+XE.MaxDistM = 7300                     -- render cap, same as events
+XE.GoneGrace = 15                      -- seconds missing (inside TrustM) before deleting
+XE.SiteTTL  = 1800                     -- forget a remembered site after this long unseen
+XE.Cluster  = XE.ClusterM * E.DistanceDivisor
+XE.Trust    = XE.TrustM * E.DistanceDivisor
+XE.MaxDist  = XE.MaxDistM * E.DistanceDivisor
+XE.col = {
+    ap    = C(235,  80,  80),          -- red: anti-personnel, triggers on foot
+    at    = C(245, 170,  70),          -- orange: anti-vehicle
+    c4    = C(250, 220,  80),          -- yellow: C4
+    other = C(200, 130, 255),          -- purple: unrecognised explosive
+}
+-- match patterns run on the lowercased name after "Deployed "
+XE.TYPES = {
+    { key = "m14",      label = "M14 Anti-Personnel Mine",   short = "M14 Mine",      kind = "ap", pats = { "m14%f[^%d]" } },
+    { key = "claymore", label = "M18A1 Claymore",            short = "Claymore",      kind = "ap", pats = { "claymore", "m18a1" } },
+    { key = "pmn2",     label = "PMN-2 Anti-Personnel Mine", short = "PMN-2 Mine",    kind = "ap", pats = { "pmn" } },
+    { key = "m19",      label = "M19 Anti-Tank Mine",        short = "M19 AT Mine",   kind = "at", pats = { "m19%f[^%d]" } },
+    { key = "tm46",     label = "TM-46 Anti-Vehicle Mine",   short = "TM-46 AT Mine", kind = "at", pats = { "tm%-?46" } },
+    { key = "tm72",     label = "TM-72 Anti-Vehicle Mine",   short = "TM-72 AT Mine", kind = "at", pats = { "tm%-?72" } },
+    { key = "c4",       label = "C4",                        short = "C4",            kind = "c4", pats = { "%f[%w]c4%f[%W]" } },
+    { key = "other",    label = "Other Explosives",          short = nil,             kind = "other",
+      pats = { "mine", "explos", "charge", "bomb", "ied", "satchel", "grenade", "tnt", "dynamite" } },
+}
+XE.ByKey = {}
+for _, t in ipairs(XE.TYPES) do XE.ByKey[t.key] = t end
+
+function XE:Set(key, on)
+    self.Show[key] = on and true or false
+    if not on then                    -- like E:Set: switching off forgets that type
+        self.Reg[key] = nil
+        self.Primed[key] = nil
+    end
+end
+function XE:Forget()
+    self.Reg = {}
+    self.Primed = {}
+end
+
+XE.classify = function(rest)
+    local low = string.lower(rest)
+    for _, t in ipairs(XE.TYPES) do
+        for _, p in ipairs(t.pats) do
+            if string.find(low, p) then return t end
+        end
+    end
+    return nil
+end
+
+-- the position to track: Base on the inner model, else any part that gives one
+XE.anchor = function(f)
+    local m = (f.ClassName == "Model") and f or f:FindFirstChildOfClass("Model") or f
+    for _, nm in ipairs({ "Base", "Body" }) do
+        local p = m:FindFirstChild(nm)
+        if p then
+            local ok, pos = pcall(function() return p.Position end)
+            if ok and typeof(pos) == "Vector3" and pos.X ~= 0 then return pos end
+        end
+    end
+    for _, d in ipairs(m:GetChildren()) do
+        local ok, pos = pcall(function() return d.Position end)
+        if ok and typeof(pos) == "Vector3" and pos.X ~= 0 then return pos end
+    end
+    return nil
+end
+
+-- ---- UI: grouped per-type toggles, like the Events page ----
+XE.ui = {}
+XE.ui.tab = vis:Sub("Explosives", "alert")
+XE.ui.ap  = XE.ui.tab:Section("Anti-Personnel (red)", "Left")
+XE.ui.at  = XE.ui.tab:Section("Anti-Vehicle (orange)", "Right")
+XE.ui.oth = XE.ui.tab:Section("Other", "Left")
+for _, t in ipairs(XE.TYPES) do
+    local sec = (t.kind == "ap") and XE.ui.ap or (t.kind == "at") and XE.ui.at or XE.ui.oth
+    sec:Toggle(t.label, false, function(on) XE:Set(t.key, on) end)
+end
+XE.ui.oth:Label("C4 = yellow, other = purple.")
+XE.ui.opt = XE.ui.tab:Section("Options", "Right")
+XE.ui.opt:Toggle("Notify When Spotted", true, function(v) XE.Notify = v end,
+    "A toast when a new explosive is found. The first sweep after switching a type on is silent.")
+XE.ui.opt:Button("Forget Remembered", function() XE:Forget() end,
+    "Clears every remembered site; anything still there is found again on the next sweep.")
+XE.ui.st   = XE.ui.tab:Section("Status", "Full")
+XE.ui.info = XE.ui.st:LiveLabel("off - switch a type on")
+XE.ui.unk  = XE.ui.st:LiveLabel("no other deployed items seen")
+XE.ui.st:Label("Grey = remembered: streamed out, last seen there.")
+
+-- ---- incremental sweep over Map.Elements ----
+XE.sweep = function(now)
+    if not XE.q then
+        if (now - (XE.sweptAt or 0)) < XE.SWEEP then return false end
+        local el = workspace:FindFirstChild("Map")
+        el = el and el:FindFirstChild("Elements")
+        XE.q = el and el:GetChildren() or {}
+        XE.out, XE.qi = {}, 1
+    end
+    local budget = math.floor(XE.PERTICK * (_G.AR2HUB_HEALTH or 1))
+    if budget < 20 then budget = 20 end
+    local stop = math.min(#XE.q, XE.qi + budget - 1)
+    for i = XE.qi, stop do
+        local f = XE.q[i]
+        local okn, nm = pcall(function() return f.Name end)
+        if okn and type(nm) == "string" and string.sub(nm, 1, 9) == "Deployed " then
+            local rest = string.sub(nm, 10)
+            local t = XE.classify(rest)
+            if t then
+                local pos = XE.anchor(f)
+                if pos then XE.out[#XE.out + 1] = { pos = pos, t = t, name = t.short or rest } end
+            elseif not XE.Unknown[rest] then
+                XE.Unknown[rest] = true
+                XE.Unknown[#XE.Unknown + 1] = rest
+            end
+        end
+    end
+    XE.qi = stop + 1
+    if XE.qi > #XE.q then
+        XE.Fresh = XE.out
+        XE.q, XE.out, XE.qi = nil, nil, 1
+        XE.sweptAt = now
+        return true                    -- a full sweep finished
+    end
+    return false
+end
+
+-- ---- sites: cluster, match against memory, expire (rebuildSites, for explosives) ----
+XE.rebuild = function(now)
+    local me = game:GetService("Players").LocalPlayer
+    local hrp = me and me.Character and me.Character:FindFirstChild("HumanoidRootPart")
+    local okm, mp = false, nil
+    if hrp then okm, mp = pcall(function() return hrp.Position end) end
+    if not (okm and typeof(mp) == "Vector3") then mp = camPos() end
+    local out = {}
+    for _, t in ipairs(XE.TYPES) do
+        if XE.Show[t.key] then
+            -- cluster this type's fresh points into sites
+            local pts = {}
+            for _, f in ipairs(XE.Fresh) do if f.t == t then pts[#pts + 1] = f end end
+            local used, sites = {}, {}
+            for i = 1, #pts do
+                if not used[i] then
+                    used[i] = true
+                    local sum, cnt = pts[i].pos, 1
+                    for j = i + 1, #pts do
+                        if not used[j] and (pts[j].pos - pts[i].pos).Magnitude < XE.Cluster then
+                            used[j] = true
+                            sum, cnt = sum + pts[j].pos, cnt + 1
+                        end
+                    end
+                    sites[#sites + 1] = { pos = sum / cnt, count = cnt, name = pts[i].name }
+                end
+            end
+
+            local reg = XE.Reg[t.key] or {}
+            XE.Reg[t.key] = reg
+            local seen = {}
+            for _, s in ipairs(sites) do
+                local rec
+                for _, r in ipairs(reg) do
+                    if (r.pos - s.pos).Magnitude < XE.Cluster * 1.5 then rec = r break end
+                end
+                if not rec then
+                    rec = { pos = s.pos, firstSeen = now }
+                    reg[#reg + 1] = rec
+                    if XE.Primed[t.key] and XE.Notify then
+                        local d = mp and metres((s.pos - mp).Magnitude) or nil
+                        toast(t.short or t.label, (s.count > 1 and (s.count .. " placed") or "placed")
+                            .. (d and (", " .. d .. E.DistanceUnit .. " away") or ""), 6)
+                    end
+                end
+                rec.pos, rec.count, rec.name = s.pos, s.count, s.name
+                rec.lastSeen, rec.goneSince = now, nil
+                seen[rec] = true
+            end
+            -- not seen this sweep: remembered while out of range, deleted when we
+            -- are close enough that its absence means it went off or was picked up
+            for i = #reg, 1, -1 do
+                local r = reg[i]
+                if not seen[r] then
+                    local d = mp and (r.pos - mp).Magnitude or math.huge
+                    if (now - r.lastSeen) > XE.SiteTTL then
+                        table.remove(reg, i)
+                    elseif d <= XE.Trust then
+                        r.goneSince = r.goneSince or now
+                        if (now - r.goneSince) > XE.GoneGrace then table.remove(reg, i) end
+                    else
+                        r.goneSince = nil
+                    end
+                end
+            end
+            for _, r in ipairs(reg) do
+                out[#out + 1] = { t = t, pos = r.pos, count = r.count or 1, name = r.name or t.short,
+                                  live = (r.lastSeen == now), lastSeen = r.lastSeen }
+            end
+            XE.Primed[t.key] = true
+        end
+    end
+    XE.Sites = out
+end
+
+AR2SPAWN("explosives esp", function()
+    local pool = {}
+    for i = 1, XE.POOL do
+        local ring = Drawing.new("Circle")
+        ring.Thickness = 1; ring.Filled = false; ring.NumSides = 18
+        ring.Radius = STYLE.Ring; ring.Visible = false
+        local core = Drawing.new("Circle")
+        core.Filled = true; core.NumSides = 12
+        core.Radius = STYLE.Core; core.Visible = false
+        local nm = Drawing.new("Text")
+        nm.Size = STYLE.NameSize; nm.Center = true; nm.Outline = true; nm.Visible = false
+        local sb = Drawing.new("Text")
+        sb.Size = STYLE.SubSize; sb.Center = true; sb.Outline = true; sb.Visible = false
+        pool[i] = { ring = ring, core = core, name = nm, sub = sb }
+    end
+
+    while _G.AR2HUB_GEN == GEN do
+        local n = 0
+        local frameOk, frameErr = pcall(function()
+        local anyOn = false
+        for _, on in pairs(XE.Show) do if on then anyOn = true break end end
+        if anyOn then
+            local now = tick()
+            if XE.sweep(now) then XE.rebuild(now) end
+            local cp = camPos()
+            if cp then
+                for i = 1, #XE.Sites do
+                    if n >= XE.POOL then break end
+                    local s = XE.Sites[i]
+                    if XE.Show[s.t.key] then
+                        local d = (s.pos - cp).Magnitude
+                        if d <= XE.MaxDist then
+                            local pt, vis2 = toScreen(s.pos + Vector3.new(0, 1, 0))
+                            if vis2 then
+                                n = n + 1
+                                local o = pool[n]
+                                local col = s.live and XE.col[s.t.kind] or STYLE.unknown
+                                o.ring.Position = pt; o.ring.Color = col; o.ring.Visible = true
+                                o.core.Position = pt; o.core.Color = col; o.core.Visible = true
+                                o.name.Text = (s.count > 1) and (s.name .. " x" .. s.count) or s.name
+                                o.name.Position = Vector2.new(pt.X, pt.Y - 30)
+                                o.name.Color = STYLE.name; o.name.Visible = true
+                                local sub = metres(d) .. E.DistanceUnit
+                                if not s.live then
+                                    local ago = math.floor(now - s.lastSeen)
+                                    sub = sub .. ((ago < 60) and string.format("  seen %ds ago", ago)
+                                        or string.format("  seen %d min ago", math.floor(ago / 60 + 0.5)))
+                                end
+                                o.sub.Text = sub
+                                o.sub.Position = Vector2.new(pt.X, pt.Y - 16)
+                                o.sub.Color = col; o.sub.Visible = true
+                            end
+                        end
+                    end
+                end
+            end
+            pcall(function()
+                local live, mem = 0, 0
+                for _, s in ipairs(XE.Sites) do if s.live then live = live + 1 else mem = mem + 1 end end
+                XE.ui.info:SetText(string.format("%d in range, %d remembered", live, mem))
+                if #XE.Unknown > 0 then
+                    XE.ui.unk:SetText("other deployed: " .. table.concat(XE.Unknown, ", ", math.max(1, #XE.Unknown - 4)))
+                end
+            end)
+        else
+            pcall(function() XE.ui.info:SetText("off - switch a type on") end)
+        end
+        end)   -- frame pcall
+        if not frameOk then
+            XE.frameErrs = (XE.frameErrs or 0) + 1
+            if XE.frameErrs <= 3 then warn("[AR2 Hub] explosives ESP frame error: " .. tostring(frameErr)) end
+        end
+        for i = n + 1, XE.POOL do
+            local o = pool[i]
+            o.ring.Visible = false; o.core.Visible = false
+            o.name.Visible = false; o.sub.Visible = false
+        end
+        task.wait(0.03)
+    end
+    for i = 1, XE.POOL do
+        pcall(function() pool[i].ring:Remove() end)
+        pcall(function() pool[i].core:Remove() end)
+        pcall(function() pool[i].name:Remove() end)
+        pcall(function() pool[i].sub:Remove() end)
+    end
+end)
+end
+-- ==================== Removals (Visuals > Removals) ====================
+-- Fog. AR2's lighting code rewrites Lighting.Atmosphere's Density and Haze EVERY frame
+-- (a direct write is undone within 0.03 s, and overwriting it from every frame stage still
+-- flickered), so the fix is at the source: the Lua tables it computes them from. Every
+-- numeric "Haze" and "Density" field the gc scanner finds is zeroed - including the
+-- Density fields that sit in their own tables, which is what an earlier attempt missed.
+-- Worked out from wraith (2026-12-03): with it running the Atmosphere held 0 every frame,
+-- and stopping it restored 339 Haze + 339 Density values (Density mostly 0.33, Haze
+-- 2.05-3.12) among the addresses I had saved.
+-- The scan is a full heap walk (~1 min freeze), so it runs once, the first time the toggle
+-- goes on, and the cache is kept for the rest of the session (it survives reloads). A
+-- value is only written if its address still holds what was captured (or the 0 we wrote),
+-- the same crash guard as the gun mods: blend tables get freed and their memory reused.
+-- Almost no top-level locals: the main chunk is at Luau's 200 register limit.
+do
+_G.FOGRM = _G.FOGRM or {}
+local FR = _G.FOGRM
+if FR.Job ~= game.JobId then FR.Cache, FR.Job = nil, game.JobId end   -- addresses are per server
+FR.On       = false
+FR.Scanning = false
+
+FR.ui = {}
+FR.ui.tab  = vis:Sub("Removals", "eye")
+FR.ui.sec  = FR.ui.tab:Section("Fog", "Full")
+FR.ui.info = FR.ui.sec:LiveLabel(FR.Cache and string.format("ready - %d fog values cached", #FR.Cache) or "not scanned yet")
+
+local function fogStatus(s) pcall(function() FR.ui.info:SetText(s) end) end
+
+-- zero every cached value (on) or write the originals back (off)
+FR.apply = function(on)
+    if not FR.Cache then return end
+    local written, moved = 0, 0
+    for _, c in ipairs(FR.Cache) do
+        local ok, live = pcall(memory_read, "double", c.addr)
+        if ok and type(live) == "number" then
+            if on and live == c.v then
+                if pcall(memory_write, "double", c.addr, 0) then written = written + 1 end
+            elseif (not on) and live == 0 then
+                if pcall(memory_write, "double", c.addr, c.v) then written = written + 1 end
+            elseif live ~= 0 and live ~= c.v then
+                moved = moved + 1
+            end
+        end
+    end
+    FR.Applied = on
+    fogStatus(string.format("%s - %d values written, %d gone stale", on and "fog OFF" or "fog restored",
+        written, moved))
+end
+-- a reload starts with the toggle off, so put the fog back if the last load removed it
+if FR.Cache and FR.Applied then FR.apply(false) end
+
+FR.prepare = function()
+    if FR.Scanning then return end
+    FR.Scanning = true
+    fogStatus("scanning... the game freezes ~1 min, once per server")
+    task.spawn(function()
+        local t0 = tick()
+        local ok, res = pcall(getgc, { "Haze", "Density" })
+        local cache = {}
+        if ok and type(res) == "table" then
+            for _, e in ipairs(res) do
+                if e.addr and tostring(e.type) == "number" then
+                    -- capture the exact live value now (the scan reports it rounded)
+                    local okr, v = pcall(memory_read, "double", e.addr)
+                    if okr and type(v) == "number" and v > 0 and v < 20 then
+                        cache[#cache + 1] = { addr = e.addr, v = v }
+                    end
+                end
+            end
+        end
+        FR.Cache, FR.Scanning = cache, false
+        print(string.format("[AR2 Hub] fog: %d values cached in %.0fs", #cache, tick() - t0))
+        if FR.On then FR.apply(true)
+        else fogStatus(string.format("ready - %d fog values cached", #cache)) end
+    end)
+end
+
+FR.ui.sec:Toggle("Remove Fog", false, function(on)
+    FR.On = on and true or false
+    if FR.On and not FR.Cache then FR.prepare()
+    else FR.apply(FR.On) end
+end, "Zeroes AR2's fog values at the source, so the atmosphere stays clear with no flicker. The first time it is switched on in a server it scans memory, which freezes the game for about a minute.")
+FR.ui.sec:Button("Rescan", function()
+    if FR.On and FR.Cache then FR.apply(false) end
+    FR.Cache = nil
+    FR.prepare()
+end, "Only needed if fog creeps back after travelling a long way. Freezes ~1 min.")
+end
 -- ==================== Movement (Combat > Movement) ====================
 -- Everything here rides on ONE verified mechanism: writes to
 -- HumanoidRootPart.AssemblyLinearVelocity apply. Measured live:
@@ -3238,6 +4061,68 @@ task.spawn(function()
     end
 end)
 end
+-- ==================== No Fall Stun (Character) ====================
+-- Characters.lua: on landing, `if FallingStarted - RootY > Globals.FallDamageStart then
+-- Animator:RunAction("Fall Impact")`, and while that plays move speed is forced to 0. The
+-- threshold is a plain number (20 studs) in the Globals table and a copy of it - neither is
+-- hashed by Telemetry (only gun FireConfig/RecoilData are). Raising both to 100000 means a
+-- landing never counts as a stunning fall; confirmed in-game 2026-12-03. Fall DAMAGE is the
+-- server's and is not touched.
+-- Found with the gc scanner (~45s freeze, once per server); a value is only written if it
+-- still holds exactly what we expect there.
+do
+_G.NOFALL = _G.NOFALL or {}
+local NF = _G.NOFALL
+if NF.Job ~= game.JobId then NF.Cache, NF.Applied, NF.Job = nil, false, game.JobId end
+NF.On, NF.Scanning, NF.HIGH = false, false, 100000
+
+local function nfStatus(s) pcall(function() NF.ui.info:SetText(s) end) end
+
+NF.apply = function(on)
+    if not NF.Cache then return end
+    local n = 0
+    for _, c in ipairs(NF.Cache) do
+        local ok, live = pcall(memory_read, "double", c.addr)
+        local want = on and c.v or NF.HIGH
+        if ok and live == want and pcall(memory_write, "double", c.addr, on and NF.HIGH or c.v) then n = n + 1 end
+    end
+    NF.Applied = on
+    nfStatus(on and string.format("on - %d values raised", n) or string.format("off - %d values restored", n))
+end
+-- a reload starts with the toggle off, so put the threshold back if the last load raised it
+if NF.Cache and NF.Applied then NF.apply(false) end
+
+NF.prepare = function()
+    if NF.Scanning then return end
+    NF.Scanning = true
+    nfStatus("scanning... the game freezes ~45s, once per server")
+    task.spawn(function()
+        local ok, res = pcall(getgc, "FallDamageStart")
+        local cache = {}
+        if ok and type(res) == "table" then
+            for _, e in ipairs(res) do
+                if e.addr and tostring(e.type) == "number" then
+                    local okr, v = pcall(memory_read, "double", e.addr)
+                    if okr and type(v) == "number" and v > 0 and v < 1000 then
+                        cache[#cache + 1] = { addr = e.addr, v = v }
+                    end
+                end
+            end
+        end
+        NF.Cache, NF.Scanning = cache, false
+        print(string.format("[AR2 Hub] no fall stun: %d values cached", #cache))
+        if NF.On then NF.apply(true) else nfStatus(string.format("ready - %d values cached", #cache)) end
+    end)
+end
+
+NF.ui = {}
+NF.ui.sec = _G.MOVE.ui.sub:Section("Fall Stun", "Full")
+NF.ui.sec:Toggle("No Fall Stun", false, function(on)
+    NF.On = on and true or false
+    if NF.On and not NF.Cache then NF.prepare() else NF.apply(NF.On) end
+end, "Landing from any height no longer plays the stun that stops you moving. Fall damage still applies. The first time it is switched on in a server it scans memory, which freezes the game for about 45 seconds.")
+NF.ui.info = NF.ui.sec:LiveLabel(NF.Cache and "ready" or "not scanned yet")
+end
 -- ==================== Map ESP (Visuals > Map) ====================
 -- Draws players, zombies and vehicles ONTO the in-game map (M). This was
 -- previously impossible because Matcha could not enumerate PlayerGui; with
@@ -3267,8 +4152,12 @@ MP.Players  = (MP.Players ~= false)
 MP.Zombies  = MP.Zombies == true
 MP.Vehicles = MP.Vehicles == true
 MP.Events   = false   -- forced: the checkbox below always draws unchecked
-MP.Names    = (MP.Names ~= false)
-MP.Scale    = MP.Scale or 7.353e-5     -- px per stud, per px of DragBin width
+MP.Explosives = false
+MP.Names   = (MP.Names ~= false)
+-- MapConfig.WorldBounds: TopLeft (-7253.4, 0, -6080.2), BottomRight (6319.2, 0, 6184)
+MP.WorldW   = 6319.2 - (-7253.4)       -- 13572.6 studs across the full map image
+MP.WorldX0  = -7253.4                  -- world X at the map image's left edge
+MP.WorldZ0  = -6080.2                  -- world Z at the map image's top edge
 MP.POOL     = 60
 MP.Refs     = nil
 MP.At       = 0
@@ -3286,14 +4175,15 @@ MP.col = {
     good     = C( 80, 230, 120),
     bad      = C(235,  80,  80),
     unknown  = C(165, 170, 180),
+    key      = C(255, 215,  60),   -- key zombies, same gold as the Zombies tab
 }
 
 MP.ui = {}
 MP.ui.sub = vis:Sub("Map", "map")
 MP.ui.sec = MP.ui.sub:Section("Map ESP", "Full")
 MP.ui.sec:Label("Draws onto the real map. Open it with M.")
-MP.ui.sec:Label("Everything is positioned relative to your own marker,")
-MP.ui.sec:Label("so panning and zooming the map are handled automatically.")
+MP.ui.sec:Label("Placed from the game's own map bounds, so it stays")
+MP.ui.sec:Label("exact through panning and zooming.")
 MP.ui.sec:Toggle("Map ESP", false, function(v) MP.Enabled = v end)
 MP.ui.sec:Toggle("Players", true, function(v) MP.Players = v end,
     "Marked players keep their colour: prioritised show red.")
@@ -3303,18 +4193,15 @@ MP.ui.sec:Toggle("Vehicles", false, function(v) MP.Vehicles = v end,
     "Uses the Vehicles tab's cache, so enable Vehicle ESP for this to have anything to draw.")
 MP.ui.sec:Toggle("Events", false, function(v) MP.Events = v end,
     "Uses the Events tab's sites, so turn on the events you want there first. Larger dots: green = alive, grey = not seen populated yet.")
+MP.ui.sec:Toggle("Explosives", false, function(v) MP.Explosives = v end,
+    "Uses the Explosives tab's sites, so turn on the types you want there first. Same colours; grey = remembered.")
 MP.ui.sec:Toggle("Show Names", true, function(v) MP.Names = v end)
 MP.ui.sec:Toggle("Show My Own Dot", false, function(v) MP.Self = v end,
-    "Draws a dot at YOUR position. It should sit exactly on your own map marker - if it does not, adjust the offsets below until it does. That calibrates the anchor.")
+    "Draws a dot at YOUR position. It should sit exactly on your own map marker - a quick check that everything else is placed right.")
 MP.ui.sec:Toggle("Map Is Open (override)", false, function(v) MP.MapOpen = v end,
-    "The game gives no readable signal for whether the map is open, so the script follows your M key. If the dots ever disappear while the map is open, or linger after closing it, flip this to resync - or just press M twice.")
-MP.ui.cal = MP.ui.sub:Section("Calibration", "Full")
-MP.ui.cal:Label("Automated calibration failed: the game's marker only updates")
-MP.ui.cal:Label("its position in coarse steps, so small test moves produce no")
-MP.ui.cal:Label("measurable signal. Tune these against a player whose real")
-MP.ui.cal:Label("location you know, or against your own dot.")
-MP.ui.cal:Slider("Scale Trim", 100, 1, 40, 200, " %", function(v) MP.Trim = v end,
-    "Scales distance from you. If distant things are too far out, lower this; if they bunch up, raise it.")
+    "Normally not needed: the script reads the open/closed state from the map itself (the status line says \"game signal\" when it is). If it says \"M key\" instead and the dots ever disappear while the map is open or linger after closing it, flip this to resync - or press M twice.")
+-- The Calibration section (Scale Trim slider) is gone: the scale now comes from the
+-- game's MapConfig.WorldBounds, so there is nothing left to tune.
 -- Offsets are no longer exposed: they were dialled in by hand and nobody else
 -- needs to touch them. Measured against the game's own marker:
 --   zoomed out (DragBin 1024 wide): X -15, Y +25
@@ -3322,7 +4209,6 @@ MP.ui.cal:Slider("Scale Trim", 100, 1, 40, 200, " %", function(v) MP.Trim = v en
 -- Y is constant, X moves 10 px between the two zoom levels, so X is
 -- interpolated from DragBin's width and Y is fixed. See MP.anchor below.
 MP.ui.info = MP.ui.sec:LiveLabel("map closed")
-MP.Trim = MP.Trim or 100
 -- X offset interpolated across zoom: -15 at DragBin 1024, -25 at 2048.
 MP.offsetFor = function(dragWidth)
     return -5 - 10 * ((dragWidth or 1024) / 1024), 25
@@ -3355,10 +4241,10 @@ task.spawn(function()
             local down = false
             local ok, d = pcall(function() return iskeypressed(0x4D) end)   -- M
             if ok then down = d and true or false end
-            if down and not MP.mWas then MP.MapOpen = not MP.MapOpen end
+            if down and not MP.mWas then MP.MapOpen = not MP.MapOpen; MP.mAt = tick() end
             MP.mWas = down
             local oke, esc = pcall(function() return iskeypressed(0x1B) end) -- Escape
-            if oke and esc then MP.MapOpen = false end
+            if oke and esc then MP.MapOpen = false; MP.mAt = tick() end
         else
             MP.mWas = false
         end
@@ -3424,8 +4310,19 @@ MP.resolve = function(now)
                     tr = far and far.c
                 end
             end
+            -- CombatRing: by name, else the only ImageLabel whose single child is
+            -- an ImageLabel. Used for the open/closed signal in the render loop.
+            local ring = drag:FindFirstChild("CombatRing")
+            if not ring then
+                for _, c in ipairs(drag:GetChildren()) do
+                    if c.ClassName == "ImageLabel" then
+                        local k = c:GetChildren()
+                        if #k == 1 and k[1].ClassName == "ImageLabel" then ring = c; break end
+                    end
+                end
+            end
             return { gui = gui, clip = clip, drag = drag, marker = marker, center = center,
-                     tl = tl, tr = tr }
+                     tl = tl, tr = tr, ring = ring }
         end
         return nil
     end)
@@ -3470,6 +4367,43 @@ task.spawn(function()
                     MP.OpenSrc = "M key"
                 end
             end
+            -- GAME-DRIVEN open/closed (from the decompiled Client.Interface.Map,
+            -- 2026-12-03). Map.Gui is the "Map" ScreenGui; Interface:Show/Hide only
+            -- flip its Enabled, which Matcha cannot read. But the Map's Heartbeat,
+            -- ONLY while Enabled, rewrites every frame:
+            --   * CombatRing.ImageTransparency = 0.75 * ((tick() % 2) / 2) ^ 0.5
+            --     (a 2 s sawtooth) -> "it changed since the last poll" means OPEN,
+            --     "unchanged for 0.35 s" means CLOSED
+            --   * LocalMarker.Position = your position -> the marker moving means
+            --     OPEN (a closed map cannot be panned or zoomed either)
+            -- The ring signal is only trusted after a change has actually been
+            -- seen, which proves the property reads live in Matcha; until then the
+            -- M-key count stays in charge and the marker can only force "open".
+            if refs then
+                if refs.ring then
+                    local okt, tr = pcall(function() return refs.ring.ImageTransparency end)
+                    if okt and type(tr) == "number" then
+                        if MP.lastTr and tr ~= MP.lastTr then
+                            MP.trAt, MP.TrLive = now, true
+                        end
+                        MP.lastTr = tr
+                    end
+                end
+                local okm, mp = pcall(function() return refs.marker.AbsolutePosition end)
+                if okm and mp then
+                    if MP.lastMk and (math.abs(mp.X - MP.lastMk.X) + math.abs(mp.Y - MP.lastMk.Y)) > 0.5 then
+                        MP.mkAt = now
+                    end
+                    MP.lastMk = mp
+                end
+                if MP.TrLive then
+                    MP.MapOpen = (now - (MP.trAt or 0)) < 0.35
+                    MP.OpenSrc = "game"
+                elseif MP.mkAt and (now - MP.mkAt) < 0.35 and MP.mkAt > (MP.mAt or 0) + 0.4 then
+                    MP.MapOpen = true
+                    MP.OpenSrc = "marker"
+                end
+            end
             local open = MP.MapOpen and refs ~= nil
             MP.Open = open
             if open then
@@ -3503,15 +4437,26 @@ task.spawn(function()
                 local hrp = lp and lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
                 local okm, me = false, nil
                 if hrp then okm, me = pcall(function() return hrp.Position end) end
-                if okd and okc and okr and oks and okm and ds and cpx and me then
-                    local scale = ds.X * MP.Scale * (MP.Trim / 100)
+                local okt, org = pcall(function() return refs.tl.AbsolutePosition end)
+                if okd and okt and okr and oks and okm and ds and org and me then
+                    -- Absolute placement from the game's own MapConfig.WorldBounds
+                    -- (2026-12-03): the four tiles span X -7253.4..6319.2 and Z
+                    -- -6080.2..6184, so a world position maps straight onto the image from
+                    -- the TopLeft tile's corner. No marker, no hand-tuned offsets - checked
+                    -- in-game against your own marker at several zooms.
+                    -- Only the TOP-LEFT corner and the top row's width are used: zoomed far
+                    -- in, the bottom tiles report clamped positions (BottomLeft X 124.5 vs
+                    -- TopLeft -128.5), which squashed the height and put dots too high. The
+                    -- bounds are uniform (same studs per pixel both ways, within 0.04%), so
+                    -- one scale from the width serves both axes.
+                    local scale = ds.X / MP.WorldW
                     local minX, minY = cr.X, cr.Y
                     local maxX, maxY = cr.X + cs.X, cr.Y + cs.Y
 
                     local function plot(wpos, col, label, radius)
                         if n >= MP.POOL then return end
-                        local sx = cpx.X + (wpos.X - me.X) * scale
-                        local sy = cpx.Y + (wpos.Z - me.Z) * scale
+                        local sx = org.X + (wpos.X - MP.WorldX0) * scale
+                        local sy = org.Y + (wpos.Z - MP.WorldZ0) * scale
                         -- clip to the viewport, or dots spill outside the map frame
                         if sx < minX or sx > maxX or sy < minY or sy > maxY then return end
                         n = n + 1
@@ -3546,6 +4491,27 @@ task.spawn(function()
                             end
                         end
                     end
+                    -- key zombies next (Zombies layer, Key Zombies on in the Zombies tab):
+                    -- gold and a size up, so a full pool can never drop them
+                    if MP.Zombies and _G.ZOMBESP and _G.ZOMBESP.Live and _G.ZOMBESP.Show
+                       and _G.ZOMBESP.Show.key then
+                        for _, e in ipairs(_G.ZOMBESP.Live) do
+                            if e.cat == "key" then
+                                local okp, p = pcall(function() return e.part.Position end)
+                                if okp and typeof(p) == "Vector3" then plot(p, MP.col.key, e.item, 4) end
+                            end
+                        end
+                    end
+                    -- explosives next, for the same reason: few, and the ones that matter
+                    if MP.Explosives and _G.EXPLESP and _G.EXPLESP.Sites then
+                        local XE = _G.EXPLESP
+                        for _, s in ipairs(XE.Sites) do
+                            if XE.Show[s.t.key] and s.pos then
+                                local col = s.live and XE.col[s.t.kind] or MP.col.unknown
+                                plot(s.pos, col, (s.count > 1) and (s.name .. " x" .. s.count) or s.name, 4)
+                            end
+                        end
+                    end
 
                     if MP.Players and P then
                         local marks = _G.PLAYERMARK or {}
@@ -3573,7 +4539,7 @@ task.spawn(function()
                         for _, e in ipairs(ZE.Live) do
                             if (not ZE.Show) or ZE.Show[e.cat] then
                                 local okp, p = pcall(function() return e.part.Position end)
-                                if okp and p then
+                                if okp and p and e.cat ~= "key" then   -- keys drew above
                                     local col = (e.cat == "armed") and MP.col.armed
                                              or (e.cat == "normal") and MP.col.player
                                              or MP.col.zombie
@@ -3607,7 +4573,7 @@ task.spawn(function()
             MP.Shown = n
             pcall(function()
                 MP.ui.info:SetText(open
-                    and string.format("map open - %d marks drawn", n)
+                    and string.format("map open - %d marks drawn (%s)", n, MP.TrLive and "game signal" or "M key")
                     or (refs and "map closed - press M"
                         or "map GUI not visible - turn on Hybrid Mode in Matcha"))
             end)
@@ -3703,6 +4669,95 @@ _G.VEHMOD.ui.info = _G.VEHMOD.ui.sec:LiveLabel("off")
 -- the remaining checks (the Fly loop's APActive gate, the stall recorder) working.
 _G.VEHMOD.AP = { on = false, phase = "off" }
 _G.VEHMOD.APActive = false
+
+-- ---- Speed Boost (2026-12-03) ----
+-- Each vehicle's Config.Physics module carries DriveSpeed and ReverseSpeed (top wheel
+-- speeds, 40-60 and 15-40) and a DriveMotorTorque per wheel; the controller reads them
+-- live, so multiplying them in memory makes the vehicle faster (doubling them on a Cargo
+-- Van was confirmed in-game). Found with the gc scanner: ~44 + 44 + 172 values, a ~40s
+-- freeze, done once per server the first time the boost goes on. Every vehicle type
+-- spawned at scan time is covered; Rescan picks up later ones.
+-- Crash guard as with the gun mods: a value is only written if it still holds exactly
+-- what was last written there. Infinite fuel was investigated and is NOT here: fuel is
+-- server-side (BurnRate 0 did not stop the drain) and the client FuelAmount fields are
+-- not what cuts the engine.
+do
+_G.SPEEDB = _G.SPEEDB or {}
+local SB = _G.SPEEDB
+if SB.Job ~= game.JobId then SB.Cache, SB.Cur, SB.Job = nil, 1, game.JobId end
+SB.On       = false
+SB.Mult     = SB.Mult or 1.5
+SB.Cur      = SB.Cur or 1            -- multiplier currently written into memory
+SB.Scanning = false
+
+local function sbStatus(s) pcall(function() _G.VEHMOD.ui.sbInfo:SetText(s) end) end
+
+-- write every cached value as original * mult
+SB.apply = function(mult)
+    if not SB.Cache then return end
+    local written, moved = 0, 0
+    for _, c in ipairs(SB.Cache) do
+        local ok, live = pcall(memory_read, "double", c.addr)
+        if ok and type(live) == "number" and math.abs(live - c.v * SB.Cur) <= math.abs(c.v) * 1e-9 then
+            if pcall(memory_write, "double", c.addr, c.v * mult) then written = written + 1 end
+        else
+            moved = moved + 1
+        end
+    end
+    SB.Cur = mult
+    sbStatus(mult == 1 and string.format("off - %d values restored", written)
+        or string.format("x%.1f on %d values (%d gone stale)", mult, written, moved))
+end
+
+-- a reload starts with the toggle off, so put back anything the last load boosted
+if SB.Cache and SB.Cur ~= 1 then SB.apply(1) end
+
+SB.prepare = function()
+    if SB.Scanning then return end
+    SB.Scanning = true
+    sbStatus("scanning... the game freezes ~40s, once per server")
+    task.spawn(function()
+        local t0 = tick()
+        -- FullSteeringUntil / NoSteeringAfter are scaled too: steering fades out between them
+        -- by min(throttle * DriveSpeed, speed), so a boosted vehicle would otherwise lose its
+        -- steering much earlier than normal (VehicleControler.setSteerWheels).
+        local ok, res = pcall(getgc, { "DriveSpeed", "ReverseSpeed", "DriveMotorTorque",
+                                       "FullSteeringUntil", "NoSteeringAfter" })
+        local cache = {}
+        if ok and type(res) == "table" then
+            for _, e in ipairs(res) do
+                if e.addr and tostring(e.type) == "number" then
+                    local okr, v = pcall(memory_read, "double", e.addr)
+                    if okr and type(v) == "number" and v > 0 and v < 1e7 then
+                        cache[#cache + 1] = { addr = e.addr, v = v }
+                    end
+                end
+            end
+        end
+        SB.Cache, SB.Cur, SB.Scanning = cache, 1, false
+        print(string.format("[AR2 Hub] speed boost: %d values cached in %.0fs", #cache, tick() - t0))
+        if SB.On then SB.apply(SB.Mult)
+        else sbStatus(string.format("ready - %d values cached", #cache)) end
+    end)
+end
+
+_G.VEHMOD.ui.sbSec = _G.VEHMOD.ui.sub:Section("Speed Boost", "Full")
+_G.VEHMOD.ui.sbSec:Toggle("Speed Boost", false, function(on)
+    SB.On = on and true or false
+    if SB.On and not SB.Cache then SB.prepare()
+    else SB.apply(SB.On and SB.Mult or 1) end
+end, "Multiplies every vehicle's top speed, reverse speed and motor torque. The first time it is switched on in a server it scans memory, which freezes the game for about 40 seconds.")
+_G.VEHMOD.ui.sbSec:Slider("Amount", 1.5, 0.1, 1.1, 3, "x", function(v)
+    SB.Mult = v
+    if SB.On and SB.Cache then SB.apply(v) end
+end, "Applies immediately while the boost is on. 2x was tested on a Cargo Van.")
+_G.VEHMOD.ui.sbSec:Button("Rescan", function()
+    if SB.Cache and SB.Cur ~= 1 then SB.apply(1) end
+    SB.Cache = nil
+    SB.prepare()
+end, "Only needed for vehicle types that spawned after the scan. Freezes ~40s.")
+_G.VEHMOD.ui.sbInfo = _G.VEHMOD.ui.sbSec:LiveLabel(SB.Cache and "ready" or "not scanned yet")
+end
 
 -- Finds the vehicle you are in via the ESP cache rather than walking the Vehicles
 -- folder: enumerating all 79 of them alongside the ESP's own sweep is what took
